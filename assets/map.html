@@ -1,0 +1,308 @@
+<!DOCTYPE html>
+<!-- SPDX-License-Identifier: GPL-3.0-only — Copyright (C) 2026 BergRU and contributors -->
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<!-- защита в глубину: страница не может ходить в сеть, кроме картинок тайлов OSM -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src file: 'unsafe-inline'; style-src file: 'unsafe-inline'; img-src file: data: https://tile.openstreetmap.org; connect-src 'none'; form-action 'none'">
+<title>Пёс-трекер</title>
+<link rel="stylesheet" href="leaflet/leaflet.css">
+<style>
+  html, body { margin: 0; height: 100%; font: 16px/1.3 system-ui, sans-serif; color: #1d1d1f; background: #fff; }
+  body { display: flex; flex-direction: column; }
+  #top { padding: 8px 12px 6px; background: #fff; box-shadow: 0 1px 4px rgba(0,0,0,.15); z-index: 1000; }
+  #row { display: flex; align-items: center; gap: 12px; }
+  #arrowBox { width: 64px; height: 64px; flex: none; }
+  #arrow { width: 64px; height: 64px; transition: transform .15s linear; }
+  #arrow path { fill: #e8590c; }
+  #arrow.unk path { fill: #adb5bd; }
+  #dist { font-size: 34px; font-weight: 700; line-height: 1; }
+  #dir { font-size: 14px; color: #555; margin-top: 2px; }
+  #dogBox { margin-left: auto; text-align: right; min-width: 0; }
+  #dogName { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 45vw; }
+  #age { font-size: 14px; font-weight: 600; }
+  #extra { font-size: 12px; color: #666; }
+  .fresh { color: #2b8a3e; } .stale { color: #e67700; } .old { color: #c92a2a; }
+  #link { font-size: 12px; color: #666; margin-top: 4px; }
+  #link.ok { color: #2b8a3e; }
+  #warn { font-size: 12px; color: #c92a2a; margin-top: 2px; }
+  #map { flex: 1; }
+  #bar { display: flex; gap: 6px; padding: 6px; background: #f1f3f5; box-shadow: 0 -1px 4px rgba(0,0,0,.1); z-index: 1000; }
+  #bar button { flex: 1; font-size: 15px; padding: 12px 2px; border: 0; border-radius: 10px; background: #fff; color: #1d1d1f; }
+  #bar button.on { background: #e8590c; color: #fff; }
+  #sheet { position: fixed; left: 0; right: 0; bottom: 0; max-height: 75%; overflow: auto; background: #fff; z-index: 2000;
+           border-radius: 14px 14px 0 0; box-shadow: 0 -4px 16px rgba(0,0,0,.25); padding: 12px 14px 16px; }
+  #sheet h3 { margin: 4px 0 10px; font-size: 18px; }
+  .item { padding: 12px 4px; border-bottom: 1px solid #eee; }
+  .item b { display: block; }
+  .item small { color: #666; }
+  .item.sel { background: #fff4e6; }
+  .btn { display: block; width: 100%; margin-top: 10px; padding: 12px; font-size: 16px; border: 0; border-radius: 10px; background: #f1f3f5; }
+  .btn.main { background: #e8590c; color: #fff; }
+  .btn.danger { color: #c92a2a; }
+  .help p, .help li { font-size: 14px; }
+  .dogIcon { font-size: 30px; line-height: 36px; text-align: center; filter: drop-shadow(0 0 2px #fff); }
+  .dogIcon .ring { position: absolute; left: 0; top: 0; width: 36px; height: 36px; border-radius: 50%; border: 3px solid #2b8a3e; box-sizing: border-box; }
+  .dogIcon.stale .ring { border-color: #e67700; } .dogIcon.old .ring { border-color: #c92a2a; }
+</style>
+</head>
+<body>
+<div id="top">
+  <div id="row">
+    <div id="arrowBox"><svg id="arrow" class="unk" viewBox="0 0 100 100"><path d="M50 6 L82 92 L50 74 L18 92 Z"/></svg></div>
+    <div><div id="dist">—</div><div id="dir">собака не выбрана</div></div>
+    <div id="dogBox"><div id="dogName">🐕 —</div><div id="age"></div><div id="extra"></div></div>
+  </div>
+  <div id="link">Узел: нет</div>
+  <div id="warn" hidden></div>
+</div>
+<div id="map"></div>
+<div id="bar">
+  <button id="bNode">📡 Узел</button>
+  <button id="bDog">🐕 Собака</button>
+  <button id="bAsk">📍 Точка</button>
+  <button id="bFollow" class="on">⦿</button>
+  <button id="bMore">⋯</button>
+</div>
+<div id="sheet" hidden></div>
+<script src="leaflet/leaflet.js"></script>
+<script>
+'use strict';
+// 0.1: экран «где собака и куда идти». Данные приходят из Java: onState, onMe, onHead, onPoint, reloadTrack.
+const $ = id => document.getElementById(id);
+const S = { st: {}, me: null, acc: -1, head: null, follow: true, devices: [], compassBad: false };
+
+const map = L.map('map', { zoomControl: false, attributionControl: true }).setView([55.75, 37.62], 13);
+map.attributionControl.setPrefix('Leaflet');   // простая подпись библиотеки, без значков
+L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: '© OpenStreetMap' }).addTo(map);
+const trail = L.polyline([], { color: '#e8590c', weight: 4, opacity: .85 }).addTo(map);
+const toDog = L.polyline([], { color: '#1971c2', weight: 2, dashArray: '6 6', opacity: .8 }).addTo(map);
+let dogM = null, meM = null, accC = null;
+map.on('dragstart', () => setFollow(false));
+
+function setFollow(on) { S.follow = on; $('bFollow').classList.toggle('on', on); if (on) { lastFit = 0; fit(); } }
+
+function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
+
+function dist(a, b) {                       // метры, гаверсинус
+  const R = 6371008.8, r = Math.PI / 180;
+  const dLat = (b[0] - a[0]) * r, dLon = (b[1] - a[1]) * r;
+  const x = Math.sin(dLat / 2) ** 2 + Math.cos(a[0] * r) * Math.cos(b[0] * r) * Math.sin(dLon / 2) ** 2;
+  return 2 * R * Math.asin(Math.min(1, Math.sqrt(x)));
+}
+function bearing(a, b) {                    // градусы от севера
+  const r = Math.PI / 180, y = Math.sin((b[1] - a[1]) * r) * Math.cos(b[0] * r);
+  const x = Math.cos(a[0] * r) * Math.sin(b[0] * r) - Math.sin(a[0] * r) * Math.cos(b[0] * r) * Math.cos((b[1] - a[1]) * r);
+  return (Math.atan2(y, x) / r + 360) % 360;
+}
+const SIDES = ['север', 'северо-восток', 'восток', 'юго-восток', 'юг', 'юго-запад', 'запад', 'северо-запад'];
+function side(deg) { return SIDES[Math.round(deg / 45) % 8]; }
+function fmtDist(m) { return m < 1000 ? Math.round(m) + ' м' : (m / 1000).toFixed(m < 10000 ? 2 : 1).replace('.', ',') + ' км'; }
+function fmtAge(sec) {
+  if (sec < 0) sec = 0;
+  if (sec < 60) return Math.round(sec) + ' с назад';
+  if (sec < 3600) return Math.floor(sec / 60) + ' мин назад';
+  if (sec < 86400) return Math.floor(sec / 3600) + ' ч ' + Math.floor(sec % 3600 / 60) + ' мин назад';
+  return Math.floor(sec / 86400) + ' дн назад';
+}
+function ageClass(sec) { return sec < 120 ? 'fresh' : sec < 600 ? 'stale' : 'old'; }
+
+function dogPos() { const d = S.st.dog; return d && d.lat != null ? [d.lat, d.lon] : null; }
+// возраст точки: по времени самой точки (GPS трекера); если его нет — по приёму телефоном
+function dogAge() {
+  const d = S.st.dog; if (!d) return null;
+  const now = Date.now() / 1000;
+  if (d.t) return now - d.t;
+  if (d.heard) return now - d.heard / 1000;
+  return null;
+}
+
+function onState(st) {
+  S.st = st || {};
+  const l = $('link');
+  l.textContent = 'Узел: ' + (S.st.ready ? 'на связи' + (S.st.node ? ' — ' + S.st.node : '') : (S.st.link || 'нет'));
+  l.className = S.st.ready ? 'ok' : '';
+  const d = S.st.dog, p = dogPos();
+  $('dogName').textContent = '🐕 ' + (d ? d.name : '—');
+  if (p) {
+    if (!dogM) dogM = L.marker(p, { icon: dogIcon('fresh'), zIndexOffset: 1000 }).addTo(map);
+    else dogM.setLatLng(p);
+  } else if (dogM) { map.removeLayer(dogM); dogM = null; }
+  const ex = [];
+  if (d && d.batt != null) ex.push(d.batt > 100 ? '🔌' : '🔋 ' + d.batt + '%');
+  if (d && d.hops != null) ex.push(d.hops === 0 ? 'напрямую' : 'через ' + d.hops + ' узл.');
+  if (d && d.rssi != null) ex.push('RSSI ' + d.rssi);
+  $('extra').textContent = ex.join(' · ');
+  const w = $('warn');
+  if (d && d.prec > 0) { w.hidden = false; w.textContent = '⚠ Канал урезает точность: точка может быть в ±' + fmtDist(d.prec) + '. Включи полную точность (⋯ → Как настроить трекер)'; }
+  else w.hidden = true;
+  redraw();
+  if (sheetKind === 'dog') showDogs();
+}
+
+let iconCls = null, arrowRot = 0;
+function dogIcon(cls) {
+  return L.divIcon({ className: 'dogIcon ' + cls, html: '<div class="ring"></div>🐕', iconSize: [36, 36], iconAnchor: [18, 18] });
+}
+
+function onMe(lat, lon, acc) {
+  S.me = [lat, lon]; S.acc = acc;
+  if (!meM) {
+    meM = L.circleMarker(S.me, { radius: 8, color: '#fff', weight: 3, fillColor: '#1971c2', fillOpacity: 1 }).addTo(map);
+    accC = L.circle(S.me, { radius: Math.max(acc, 0), color: '#1971c2', weight: 1, fillOpacity: .08, interactive: false }).addTo(map);
+  } else { meM.setLatLng(S.me); accC.setLatLng(S.me); accC.setRadius(Math.max(acc, 0)); }
+  redraw();
+}
+
+function onHead(deg) { S.head = deg; redraw(); }
+function onCompassAcc(a) { S.compassBad = a < 2; redraw(); }
+
+function redraw() {
+  const p = dogPos(), age = dogAge();
+  const arrow = $('arrow');
+  if (p && S.me) {
+    const m = dist(S.me, p), b = bearing(S.me, p);
+    $('dist').textContent = fmtDist(m);
+    let target = b, txt = side(b) + ' ' + Math.round(b) + '°';
+    if (S.head != null) target = b - S.head; else txt += ' · север вверху';
+    if (S.compassBad) txt += ' · откалибруй компас восьмёркой';
+    $('dir').textContent = txt;
+    arrowRot += (((target - arrowRot) % 360) + 540) % 360 - 180;   // кратчайший поворот: без полного оборота на 359→0
+    arrow.style.transform = 'rotate(' + arrowRot + 'deg)';
+    arrow.classList.remove('unk');
+    toDog.setLatLngs([S.me, p]);
+  } else {
+    $('dist').textContent = '—';
+    $('dir').textContent = !S.st.dog ? 'собака не выбрана' : !p ? 'точки собаки ещё нет' : 'жду своё место (GPS)';
+    arrow.classList.add('unk');
+    arrow.style.transform = '';
+    toDog.setLatLngs([]);
+  }
+  showAge(age, p);
+  if (S.follow) fit();
+}
+
+function showAge(age, p) {
+  const a = $('age');
+  if (age != null && p) { a.textContent = 'точка ' + fmtAge(age); a.className = ageClass(age); }
+  else a.textContent = '';
+  if (dogM && age != null) {
+    const c = ageClass(age);
+    if (c !== iconCls) { iconCls = c; dogM.setIcon(dogIcon(c)); }
+  }
+}
+
+let lastFit = 0;
+function fit() {
+  const now = Date.now(); if (now - lastFit < 1500) return; lastFit = now;
+  const p = dogPos();
+  if (p && S.me) map.fitBounds(L.latLngBounds([p, S.me]), { padding: [50, 50], maxZoom: 17, animate: true });
+  else if (p) map.setView(p, Math.max(map.getZoom(), 15));
+  else if (S.me) map.setView(S.me, Math.max(map.getZoom(), 15));
+}
+
+function reloadTrack() {
+  let t = [];
+  try { t = JSON.parse(App.track()); } catch (e) { }
+  trail.setLatLngs(t);
+}
+function onPoint(lat, lon) { trail.addLatLng([lat, lon]); }
+
+setInterval(() => { if (S.st.dog) showAge(dogAge(), dogPos()); }, 1000);
+
+// ---------------------------------------------------------------- листы снизу
+let sheetKind = null;
+function sheet(kind, html) {
+  sheetKind = kind;
+  const s = $('sheet'); s.innerHTML = html + '<button class="btn" id="sClose">Закрыть</button>'; s.hidden = false;
+  $('sClose').onclick = closeSheet;
+}
+function closeSheet() { sheetKind = null; $('sheet').hidden = true; }
+
+function devHtml() {
+  let h = '';
+  for (const d of S.devices) h += '<div class="item" data-addr="' + esc(d.addr) + '"><b>' + esc(d.name) + '</b><small>' + esc(d.addr) + '</small></div>';
+  return h;
+}
+function showNodes() {
+  const st = S.st;
+  let h = '<h3>📡 Мой узел Meshtastic</h3>';
+  h += '<div class="item"><b>' + esc(st.ready ? 'На связи' + (st.node ? ': ' + st.node : '') : (st.link || 'нет узла')) + '</b>'
+     + '<small>Телефон подключается к своему узлу по Bluetooth. Трекер собаки шлёт точки на узел по радио.</small></div>';
+  h += '<button class="btn main" id="sScan">Найти узлы рядом</button><div id="devList">' + devHtml() + '</div>';
+  if (st.link && st.link !== 'нет узла') h += '<button class="btn danger" id="sForget">Отключиться от узла</button>';
+  sheet('node', h);
+  $('sScan').onclick = () => { S.devices = []; $('devList').innerHTML = ''; $('sScan').textContent = 'Ищу… (10 с)'; $('sScan').disabled = true; App.scan(); };
+  const f = $('sForget'); if (f) f.onclick = () => { App.forget(); closeSheet(); };
+  bindDevs();
+}
+function bindDevs() {
+  for (const el of document.querySelectorAll('#devList .item[data-addr]')) el.onclick = () => { App.connect(el.dataset.addr); closeSheet(); };
+}
+function onDevices(list) {
+  S.devices = list || [];
+  if (sheetKind !== 'node' || !$('devList')) return;
+  $('devList').innerHTML = devHtml(); bindDevs();
+}
+function onScanDone() {
+  const b = $('sScan'); if (!b || sheetKind !== 'node') return;
+  b.disabled = false; b.textContent = 'Найти узлы рядом';
+  if (!S.devices.length) $('devList').innerHTML = '<div class="item"><small>Узлов не нашёл. Включи узел; если к нему подключён другой телефон — отключи его там.</small></div>';
+}
+
+function showDogs() {
+  const st = S.st, nodes = (st.nodes || []).filter(n => !n.me);
+  let h = '<h3>🐕 Какой узел — трекер собаки</h3>';
+  if (!st.ready) h += '<div class="item"><small>Сначала подключи свой узел — список узлов придёт от него.</small></div>';
+  nodes.sort((a, b) => (b.heard || 0) - (a.heard || 0));
+  for (const n of nodes) {
+    const sel = st.dog && st.dog.num === n.num;
+    const info = [];
+    if (n.heard) info.push('слышен ' + fmtAge((Date.now() - n.heard) / 1000));
+    info.push(n.lat != null ? (S.me ? fmtDist(dist(S.me, [n.lat, n.lon])) + ' от тебя' : 'есть точка') : 'без точки');
+    if (n.batt != null && n.batt <= 100) info.push('🔋 ' + n.batt + '%');
+    h += '<div class="item' + (sel ? ' sel' : '') + '" data-num="' + esc(n.num) + '"><b>' + (sel ? '✔ ' : '') + esc(n.name)
+       + (n.short ? ' (' + esc(n.short) + ')' : '') + '</b><small>' + esc(n.id) + ' · ' + esc(info.join(' · ')) + '</small></div>';
+  }
+  if (st.ready && !nodes.length) h += '<div class="item"><small>Узел пока не знает других узлов. Включи трекер и подожди пару минут.</small></div>';
+  sheet('dog', h);
+  for (const el of document.querySelectorAll('#sheet .item[data-num]')) el.onclick = () => { App.dog(el.dataset.num); closeSheet(); setFollow(true); };
+}
+
+function showMore() {
+  const n = S.st.trackLen || 0;
+  let h = '<h3>⋯ Ещё</h3>';
+  h += '<button class="btn" id="sGpx">💾 Сохранить след собаки (GPX, ' + n + ' точ.)</button>';
+  h += '<button class="btn danger" id="sClear">🗑 Очистить след</button>';
+  h += '<button class="btn" id="sHelp">❓ Как настроить трекер</button>';
+  h += '<button class="btn" id="sAbout">ℹ О программе</button>';
+  sheet('more', h);
+  $('sGpx').onclick = () => { App.gpx(); closeSheet(); };
+  $('sClear').onclick = () => { if (confirm('Стереть след собаки?')) { App.clearTrack(); closeSheet(); } };
+  $('sHelp').onclick = showHelp;
+  $('sAbout').onclick = () => sheet('about', '<h3>Пёс-трекер 0.2</h3><div class="help"><p>Простое приложение для трекера собаки на Meshtastic.</p>'
+    + '<p>Свободная программа, лицензия GNU GPL 3.0. Исходный код: github.com/BergRU/pes-tracker</p>'
+    + '<p>Карта © участники OpenStreetMap (openstreetmap.org/copyright). Leaflet © Владимир Агафонкин, лицензия BSD-2.</p>'
+    + '<p>Meshtastic® — товарный знак Meshtastic LLC; приложение с проектом Meshtastic не связано.</p></div>');
+}
+
+function showHelp() {
+  sheet('help', '<h3>Как настроить трекер собаки</h3><div class="help"><ol>'
+    + '<li><b>Один канал.</b> Трекер и твой узел — на одном канале с одним ключом. Лучше свой закрытый канал, а не общий LongFast.</li>'
+    + '<li><b>Полная точность.</b> В настройках канала: точность позиции — полная (Precise). Иначе точка «гуляет» на сотни метров.</li>'
+    + '<li><b>Частые точки.</b> На трекере: Position → интервал рассылки 30–60 с, «умная» позиция включена, минимальный интервал 15–30 с, обновление GPS 10–30 с. Роль — Tracker или Client.</li>'
+    + '<li><b>Батарея.</b> Чем чаще точки, тем быстрее садится трекер. На долгий поиск — 60 с.</li>'
+    + '<li><b>Дальность.</b> В лесу — от нескольких сотен метров до 1–2 км, с возвышенности больше. Узел повыше или ретранслятор помогают.</li>'
+    + '<li><b>Кнопка «📍 Точка»</b> просит трекер прислать точку сейчас. Если собака вне связи, ответа не будет.</li>'
+    + '</ol><p>К узлу по Bluetooth подключается только один телефон: если узел не находится — отключи его в официальном приложении Meshtastic.</p></div>');
+}
+
+$('bNode').onclick = showNodes;
+$('bDog').onclick = showDogs;
+$('bAsk').onclick = () => App.ask();
+$('bFollow').onclick = () => setFollow(!S.follow);
+$('bMore').onclick = showMore;
+</script>
+</body>
+</html>
